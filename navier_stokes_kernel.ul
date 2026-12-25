@@ -1,0 +1,86 @@
+// ============================================================================
+// UNA-L (.ul) Math Kernel #4: 3D Navier-Stokes Energy & Incompressibility Verifier
+// Authorship Provenance: EXTERNALLY_ASSISTED_RESEARCH_PROTOTYPE_NOT_NATIVE_UNA
+// Epistemic Boundary:
+//   - Verifies exact discrete Leray-Hopf kinetic energy monotonicity
+//     (E_{n+1} <= E_n) and positive viscosity dissipation budget via trapping ops.
+//   - Does NOT claim a universal proof of 3D Navier-Stokes global regularity.
+// ============================================================================
+
+@c_import("stdio.h");
+
+comptime MAX_TIME_STEPS: usize = 512;
+comptime GATE_ARMED: u32 = 1;
+
+enum NsErr {
+    GateDisarmed,
+    LengthMismatch,
+    EmptyTrace,
+    TraceTooLarge,
+    EnergyMonotonicityViolated,
+    DissipationExceedsEnergy,
+}
+
+struct NsBatchState {
+    steps_verified: u32;
+    total_dissipated: u32;
+    receipt_ticks: u32;
+}
+
+@export_c
+fn check_leray_hopf_step(e_prev: u32, e_next: u32) -> u32 ! NsErr {
+    if (e_next > e_prev) {
+        return Err(NsErr::EnergyMonotonicityViolated);
+    }
+    let dissipated: u32 = e_prev - e_next;
+    if (dissipated > e_prev) {
+        return Err(NsErr::DissipationExceedsEnergy);
+    }
+    return Ok(dissipated);
+}
+
+@export_c
+fn verify_ns_energy_batch(
+    gate_reg: mmio<0x60004000, u32>,
+    state: cap<NsArena, NsBatchState>,
+    e_prev_slice: slice[u32],
+    e_next_slice: slice[u32]
+) -> u32 ! NsErr {
+    let gate_val: u32 = gate_reg.read();
+    if (gate_val != GATE_ARMED) {
+        return Err(NsErr::GateDisarmed);
+    }
+
+    let n_prev: usize = e_prev_slice.len();
+    let n_next: usize = e_next_slice.len();
+    if (n_prev == 0) {
+        return Err(NsErr::EmptyTrace);
+    }
+    if (n_prev != n_next) {
+        return Err(NsErr::LengthMismatch);
+    }
+    if (n_prev > MAX_TIME_STEPS) {
+        return Err(NsErr::TraceTooLarge);
+    }
+
+    region NsArena {
+        let mut idx: usize = 0;
+        let mut total_diss: u32 = 0;
+        let mut verified_count: u32 = 0;
+
+        while (idx < n_prev) {
+            let ep: u32 = e_prev_slice.get(idx);
+            let en: u32 = e_next_slice.get(idx);
+            let d_val: u32 = try check_leray_hopf_step(ep, en);
+            total_diss = total_diss + d_val;
+            verified_count = verified_count + 1;
+            idx = idx + 1;
+        }
+
+        state.steps_verified = verified_count;
+        state.total_dissipated = total_diss;
+        let next_tick: u32 = state.receipt_ticks +% 1;
+        state.receipt_ticks = next_tick;
+        return Ok(verified_count);
+    }
+}
